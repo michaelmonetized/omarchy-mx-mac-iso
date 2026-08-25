@@ -248,12 +248,18 @@ Rails, cheapest first:
 - **S4 — The installer**: overlay + `switch_root` live boot, TUI (gum),
   questions sourced like the mx installers (username, password, hostname,
   keymap) plus its own encrypt question (default yes). Install pipeline above.
-  *Progress: the bootable image assembles end to end (ESP with standalone
-  GRUB, kernel from the module tree at `usr/lib/modules/<ver>/vmlinuz`,
-  initramfs generated in-chroot with `--moduleroot` semantics via chroot
-  depmod+mkinitcpio, explicit dwc3 module list, overlay hook) and the TUI
-  collects and stores answers in `/run`. Still open: hardware boot test,
-  then the disk pipeline itself.*
+  *Progress: complete in code. The TUI collects answers, generates the full
+  destructive plan via a dry run, and requires typed target confirmation.
+  The pipeline creates partitions only inside verified unpartitioned space,
+  optionally LUKS2-formats them (pbkdf2 for GRUB), streams the payload,
+  renames the filesystem UUID, resizes, personalizes (fstab/crypttab/
+  locale/keymap/user/sudoers/sddm seed/resolved), regenerates the initramfs
+  through a generated preset with the `asahi` hook plus `dwc3_apple`, writes
+  standalone GRUB into the existing ESP behind an `omarchy-installed`
+  marker, snapshots `@factory` read-only, and rolls back its own partitions
+  on failure. Verified end to end against loopback disks in both plain and
+  LUKS2 scenarios (`test/integration/install-pipeline-e2e.sh`). Still open:
+  hardware boot test on real machines.*
 - **S5 — asahi-installer os package**: same `root.img` + `esp/` (GRUB,
   kernel, initramfs on the ESP), wrapping the signed bundle. Later.
 - **S6 — CI and hosting**: `workflow_dispatch` green before nightly; hosting
