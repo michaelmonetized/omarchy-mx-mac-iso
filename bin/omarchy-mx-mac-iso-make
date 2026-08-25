@@ -66,7 +66,7 @@ if ! "$docker_bin" info >/dev/null 2>&1; then
   fail "No Docker daemon is reachable. Start Docker Desktop, or run 'colima start --arch aarch64 --vm-type vz'."
 fi
 
-if [[ $(uname -m) != arm64 ]]; then
+if [[ $(uname -m) != arm64 && $(uname -m) != aarch64 ]]; then
   printf 'Warning: host is not arm64; the build will run under emulation and be slow.\n' >&2
 fi
 
@@ -88,7 +88,9 @@ run_args=(
   -v "$repo_root:/build"
   -v "$cache_volume:/cache"
   -v "$cache_volume:/out"
+  -v "$repo_root/pkgs:/pkgs:ro"
 )
+mkdir -p "$repo_root/pkgs"
 
 if [[ ${debug:-0} == 1 ]]; then
   exec "$docker_bin" -it "${run_args[@]}" "$image_name" /bin/bash

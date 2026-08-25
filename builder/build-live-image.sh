@@ -167,7 +167,10 @@ dd if="$payload_img" of="$final_img" bs=4M seek="$((start_root * 512))" \
 rm -f "$esp_img"
 
 say "Writing checksum"
-sha256sum "$final_img" >"$final_img.sha256"
+# Checksum files carry bare filenames so they verify on any host, not just
+# inside the builder container.
+( cd "$(dirname "$final_img")" &&
+  sha256sum "$(basename "$final_img")" >"$(basename "$final_img").sha256" )
 
 apparent=$(du -h --apparent-size "$final_img" | cut -f1)
 actual=$(du -h "$final_img" | cut -f1)

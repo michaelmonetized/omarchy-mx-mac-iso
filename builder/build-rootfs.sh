@@ -85,6 +85,16 @@ pacman "${pac_flags[@]}" -Sy
 say "Installing ${#packages[@]} repository packages into the staged root"
 pacman "${pac_flags[@]}" -S "${packages[@]}"
 
+# Local overrides (e.g. linux-omnux / m1n1 from the Omnux integration
+# branches for M3-class machines): drop *.pkg.tar.* into ./pkgs/ on the host
+# and they replace their repository counterparts here. Hookless, like every
+# other staging step.
+if compgen -G '/pkgs/*.pkg.tar.*' >/dev/null; then
+  say "Installing local override packages"
+  # shellcheck disable=SC2086  # intentional multi-package transaction
+  pacman "${pac_flags[@]}" -U /pkgs/*.pkg.tar.*
+fi
+
 say "Verifying the signed asahi-quattro channel"
 bash "$repo_root/builder/verify-channel.sh" "$bundle_dir"
 
@@ -116,6 +126,19 @@ done
 say "Layering the live installer overlay"
 rsync -a "$repo_root/builder/rootfs-overlay/" "$rootfs_dir/"
 chmod 0755 "$rootfs_dir/usr/local/bin/omarchy-mx-mac-install"
+
+# Shared safety and pipeline libraries: one source of truth in builder/lib,
+# shipped into the image so the installer never carries a stale copy.
+install -Dm 0644 "$repo_root/builder/lib/disk-safety.sh" \
+  "$rootfs_dir/usr/local/lib/omarchy-mx-mac/disk-safety.sh"
+install -Dm 0644 "$repo_root/builder/lib/install-pipeline.sh" \
+  "$rootfs_dir/usr/local/lib/omarchy-mx-mac/install-pipeline.sh"
+
+# Signed-bundle provenance marker, same file the fresh installer maintains.
+if [[ -f $bundle_dir/asahi-quattro-release ]]; then
+  install -Dm 0644 "$bundle_dir/asahi-quattro-release" \
+    "$rootfs_dir/var/lib/omarchy/asahi-quattro-release"
+fi
 
 target_gnupg=$rootfs_dir/etc/pacman.d/gnupg
 pacman-key --gpgdir "$target_gnupg" --init >/dev/null
@@ -205,7 +228,9 @@ rm -rf "$rootfs_dir" "$bundle_dir"
 apparent=$(du -h --apparent-size "$image_path" | cut -f1)
 actual=$(du -h "$image_path" | cut -f1)
 say "Writing checksum"
-sha256sum "$image_path" >"$image_path.sha256"
+# Checksum files carry bare filenames so they verify on any host.
+( cd "$(dirname "$image_path")" &&
+  sha256sum "$(basename "$image_path")" >"$(basename "$image_path").sha256" )
 
 printf '\nDone: %s\n  apparent size %s, allocated %s\n  sha256 %s\n' \
   "$image_path" "$apparent" "$actual" "$(cut -d' ' -f1 "$image_path.sha256")"

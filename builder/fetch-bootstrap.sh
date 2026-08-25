@@ -11,7 +11,19 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 docker_bin="${DOCKER:-docker}"
 base_image=omarchy-mx-mac-alarm-base
-bootstrap_url="${ALARM_BOOTSTRAP_URL:-http://mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz}"
+# The round-robin mirror hands out stale members that 404 the current
+# bootstrap; try known-good mirrors explicitly before giving up.
+bootstrap_mirrors=()
+if [[ -n ${ALARM_BOOTSTRAP_MIRRORS:-} ]]; then
+  # The override is a space-separated mirror list.
+  # shellcheck disable=SC2206
+  bootstrap_mirrors+=($ALARM_BOOTSTRAP_MIRRORS)
+fi
+bootstrap_mirrors+=(
+  http://fl.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+  http://de3.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+  http://mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+)
 cache_dir="$repo_root/.cache"
 
 fail() {
@@ -32,11 +44,21 @@ command -v curl >/dev/null 2>&1 || fail "curl is unavailable."
 mkdir -p "$cache_dir"
 
 tar_path="$cache_dir/ArchLinuxARM-aarch64-latest.tar.gz"
+bootstrap_url=
 if [[ ! -f $tar_path ]]; then
-  printf '=> Downloading %s\n' "${bootstrap_url##*/}"
-  curl --fail --location --retry 3 --output "$tar_path.part" "$bootstrap_url" ||
-    fail "Could not download the Arch Linux ARM bootstrap."
-  mv "$tar_path.part" "$tar_path"
+  downloaded=0
+  for candidate_url in "${bootstrap_mirrors[@]}"; do
+    [[ -n $candidate_url ]] || continue
+    printf '=> Downloading %s from %s\n' "${candidate_url##*/}" "${candidate_url%/*}"
+    if curl --fail --location --retry 3 --output "$tar_path.part" "$candidate_url"; then
+      mv "$tar_path.part" "$tar_path"
+      bootstrap_url=$candidate_url
+      downloaded=1
+      break
+    fi
+    rm -f "$tar_path.part"
+  done
+  (( downloaded == 1 )) || fail "Could not download the Arch Linux ARM bootstrap from any mirror."
 fi
 
 printf '=> Verifying checksum\n'
@@ -46,10 +68,16 @@ marker="$tar_path.verified"
 if [[ -f $marker ]]; then
   printf '=> Bootstrap tarball already verified\n'
 else
-  if ! expected=$(curl --fail --location --retry 3 -s "$bootstrap_url.md5" | awk '{ print $1 }'); then
-    fail "Could not download the bootstrap checksum."
-  fi
-  [[ $expected =~ ^[0-9a-f]{32}$ ]] || fail "Could not read the bootstrap checksum."
+  expected=
+  for candidate_url in ${bootstrap_url:+"$bootstrap_url"} "${bootstrap_mirrors[@]}"; do
+    [[ -n $candidate_url ]] || continue
+    if expected=$(curl --fail --location --retry 3 -s --max-time 30 "$candidate_url.md5" | awk '{ print $1 }') &&
+      [[ $expected =~ ^[0-9a-f]{32}$ ]]; then
+      break
+    fi
+    expected=
+  done
+  [[ -n $expected ]] || fail "Could not download the bootstrap checksum."
   if command -v md5sum >/dev/null 2>&1; then
     actual=$(md5sum "$tar_path" | awk '{ print $1 }')
   else
