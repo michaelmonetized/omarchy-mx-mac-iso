@@ -1,14 +1,18 @@
 #!/bin/bash
-# Omarchy MX Mac live installer — first iteration: asks every question the
-# install pipeline will need and stores signed-off answers in /run.
+# Omarchy MX Mac live installer.
 #
-# The disk pipeline (parted, optional luksFormat, dd of the payload, GRUB
-# into the existing ESP) lands in the next iteration; this script refuses to
-# touch any disk until then.
+# Asks every question, previews the exact destructive plan (a full dry run
+# generates it), and only then touches disk. The heavy lifting lives in
+# /usr/local/lib/omarchy-mx-mac/install-pipeline.sh; Apple partition safety
+# in disk-safety.sh. On any failure, partitions this run created are rolled
+# back and nothing else is modified.
 
 set -euo pipefail
 
 answers=/run/omarchy-mx-mac-answers.env
+pipeline_lib=/usr/local/lib/omarchy-mx-mac/install-pipeline.sh
+safety_lib=/usr/local/lib/omarchy-mx-mac/disk-safety.sh
+run_dir=/run/omarchy-install
 
 fail() {
   printf 'Error: %s\n' "$*" >&2
@@ -16,11 +20,20 @@ fail() {
 }
 
 command -v gum >/dev/null 2>&1 || fail "gum is unavailable."
+[[ -r $pipeline_lib && -r $safety_lib ]] || fail "Installer libraries are missing from this medium."
+
+# shellcheck source=builder/lib/disk-safety.sh
+source "$safety_lib"
+# shellcheck source=builder/lib/install-pipeline.sh
+source "$pipeline_lib"
+
+(( EUID == 0 )) || fail "Run me as root."
+[[ $(uname -m) == aarch64 ]] || fail "This installer only runs on arm64 hardware."
 
 clear
 printf '\n  Omarchy MX Mac — Apple Silicon live installer\n\n'
-gum style --foreground 212 "This medium can install or repair Omarchy MX Mac on this machine."
-gum style --faint "Nothing is written to disk in this preview build."
+gum style --foreground 212 "This medium installs or repairs Omarchy MX Mac on this machine."
+gum style --faint "Nothing is written until you confirm the final plan."
 
 hostname=$(gum input --placeholder "hostname" --value "omarchy" --header "Hostname")
 [[ $hostname =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,61}$ ]] || fail "'$hostname' is not a valid hostname."
@@ -38,20 +51,153 @@ done
 keymap=$(gum choose --header "Keymap" us fr de es it uk ca ch br jp no se "fi" pl pt ru ua be)
 encrypt=$(gum confirm "Encrypt the system partition (LUKS2)?" --affirmative "Yes" --negative "No" && echo yes || echo no)
 
+if [[ $encrypt == yes ]]; then
+  if gum confirm "Use your login password for disk encryption too?" \
+    --affirmative "Same password" --negative "Different"; then
+    IP_LUKS_PASSPHRASE=$password
+  else
+    while :; do
+      IP_LUKS_PASSPHRASE=$(gum input --password --header "Disk encryption passphrase")
+      luks_again=$(gum input --password --header "Passphrase again")
+      [[ -n $IP_LUKS_PASSPHRASE && $IP_LUKS_PASSPHRASE == "$luks_again" ]] && break
+      gum style --foreground 196 "Passphrases are empty or do not match; try again."
+    done
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Target selection
+# ---------------------------------------------------------------------------
+
+mapfile -t targets < <(ip_discover_targets)
+((${#targets[@]} > 0)) || fail "No usable install target found. Internal disks need unpartitioned space left by the UEFI-only provision; external disks must be at least 8 GiB."
+
+declare -A target_kind target_desc
+choices=()
+for i in "${!targets[@]}"; do
+  IFS='|' read -r kind _ description _ <<<"${targets[$i]}"
+  choices+=("$i" "$description")
+  target_kind[$i]=$kind
+  target_desc[$i]=$description
+done
+
+selection=$(gum choose --header "Where should Omarchy be installed?" --height 12 ${choices[@]+"${choices[@]}"}) ||
+  fail "No target selected."
+IFS='|' read -r target_kind target_device description _ <<<"${targets[$selection]}"
+
+free_start=
+free_sectors=
+if [[ $target_kind == free-space ]]; then
+  IFS='|' read -r free_start _ free_sectors <<<"$(ip_largest_free_area "$target_device")"
+  [[ -n $free_sectors ]] || fail "No unpartitioned space found on $target_device anymore."
+  (( free_sectors * 512 >= 6 * 1024 * 1024 * 1024 )) ||
+    fail "The largest unpartitioned area is under 6 GiB; the payload needs more."
+elif [[ $target_kind == whole-disk ]]; then
+  ds_assert_no_apple_partitions "$target_device" || fail "Refusing to erase $target_device."
+fi
+
+# ---------------------------------------------------------------------------
+# Dry-run pass: generate the exact destructive plan, show it, get consent.
+# ---------------------------------------------------------------------------
+
+mkdir -p "$run_dir"
+: >"$IP_PLAN_LOG"
+
+export IP_DRY_RUN=1
+export IP_TARGET_KIND=$target_kind IP_TARGET_DISK=$target_device
+export IP_FREE_START=${free_start:-} IP_FREE_SECTORS=${free_sectors:-}
+export hostname username keymap encrypt
+export IP_LUKS_PASSPHRASE=${IP_LUKS_PASSPHRASE:-}
+
+run_pipeline() {
+  local part real_root esp_dir="$IP_MNT/boot/efi"
+  if [[ $target_kind == whole-disk ]]; then
+    part=$(ip_wipe_and_partition_whole_disk "$target_device") || return 1
+  else
+    part=$(ip_create_root_partition "$target_device" "$free_start" "$free_sectors") || return 1
+  fi
+  if [[ $encrypt == yes ]]; then
+    real_root=$(ip_luks_format_open "$part") || return 1
+  else
+    real_root=$part
+  fi
+  ip_dd_payload "$real_root" || return 1
+  ip_finalize_btrfs "$real_root" || return 1
+  ip_mount_installed_root "$real_root" || return 1
+  esp_partuuid=$(ip_system_esp_partuuid) || return 1
+  ip_mount_system_esp "$esp_dir" || return 1
+  if [[ $encrypt == yes ]]; then
+    root_spec="/dev/mapper/$IP_MAPPER"
+  else
+    root_spec="UUID=$(cat "$run_dir/root-fsuuid" 2>/dev/null || echo ROOTFSUUID)"
+  fi
+  ip_personalize "$root_spec" "$esp_partuuid" || return 1
+  ip_install_boot "$esp_dir" || return 1
+  umount "$esp_dir" 2>/dev/null || true
+  ip_teardown_chroot
+  ip_unmount_installed_root
+}
+
+gum format "# Plan preview" \
+  "Target: **${target_desc[$selection]}**" \
+  "Encryption: **$encrypt**" \
+  "" \
+  "Every command below will really run after you confirm." >&2
+echo
+sed 's/^/    /' "$IP_PLAN_LOG"
+echo
+
+gum style --foreground 214 "macOS and all Apple partitions stay untouched. Only the new partition is written." >&2
+gum confirm "Execute this plan now?" --affirmative "Install" --negative "Abort" || exit 0
+
+typed=$(gum input --header "Type the device name to continue (${target_device##*/})" --placeholder "${target_device##*/}")
+[[ $typed == "${target_device##*/}" ]] || fail "Device name did not match; aborting."
+
+# ---------------------------------------------------------------------------
+# Real run, with rollback of everything this run created.
+# ---------------------------------------------------------------------------
+
 {
   printf 'hostname=%q\n' "$hostname"
   printf 'username=%q\n' "$username"
-  printf 'password=%q\n' "$password"
   printf 'keymap=%s\n' "$keymap"
   printf 'encrypt=%s\n' "$encrypt"
 } >"$answers"
 chmod 600 "$answers"
 
+: >"$IP_PLAN_LOG"
+rollback() {
+  status=$?
+  trap - EXIT
+  set +e
+  ip_teardown_chroot
+  ip_unmount_installed_root
+  ip_close_luks
+  # ds_created_parts comes from disk-safety.sh
+  # shellcheck disable=SC2154
+  if (( ${#ds_created_parts[@]} )); then
+    gum style --foreground 196 "Rolling back the partitions created by this run..." >&2
+    ds_rollback_created_parts
+  fi
+  exit $status
+}
+trap rollback EXIT
+
+export IP_DRY_RUN=0
+run_pipeline
+
+trap - EXIT
+ip_close_luks
+
 clear
-gum style --foreground 46 "Answers recorded."
+gum style --foreground 46 "Omarchy MX Mac installed."
 gum format \
-  "- hostname: **$hostname**" \
   "- user: **$username**" \
-  "- keymap: **$keymap**" \
-  "- luks: **$encrypt**"
-gum style --faint "The install pipeline arrives with the next builder release; rebooting now is safe."
+  "- hostname: **$hostname**" \
+  "- encryption: **$encrypt**" \
+  "" \
+  "The boot menu picks this system automatically. Keep macOS intact:" \
+  "hold Option at startup to choose between them."
+gum confirm "Remove the USB stick and reboot now?" --affirmative "Reboot" --negative "Stay here" &&
+  reboot ||
+  true

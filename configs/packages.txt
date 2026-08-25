@@ -40,6 +40,7 @@ iwd
 # Image and installer tooling that must exist in the live payload later;
 # cheap to carry now so S4 does not grow the artifact twice
 btrfs-progs
+cryptsetup
 dosfstools
 e2fsprogs
 parted

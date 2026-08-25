@@ -231,4 +231,14 @@ if (( verify_only )); then
   exit 0
 fi
 
+# Provenance marker consumed by installed systems and upgrades; mirrors
+# omarchy-install-asahi-fresh's /var/lib/omarchy/asahi-quattro-release.
+cat >"$bundle_dir/asahi-quattro-release" <<EOF
+format=1
+sequence=$release_sequence
+tag=$release_tag
+source_commit=$source_commit
+package_source_commit=$package_source_commit
+EOF
+
 printf 'Verified %s (%s), %d packages in %s\n' "$release_tag" "$source_commit" "$package_count" "$bundle_dir"
