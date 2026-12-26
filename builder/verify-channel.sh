@@ -86,6 +86,14 @@ download_release_asset() {
   download_url "$DOWNLOAD_BASE_URL/$1/$2" "$3"
 }
 
+wait_downloads() {
+  local pid status=0
+  for pid in "$@"; do
+    wait "$pid" || status=1
+  done
+  (( status == 0 )) || exit 1
+}
+
 read_field() {
   sed -n "s/^$1=//p" "$2" | head -1
 }
@@ -110,8 +118,11 @@ channel_sequence=""
 if [[ -z $release_tag ]]; then
   say "Reading the channel pointer"
   channel="$work_dir/asahi-quattro-channel"
-  download_release_asset "$CHANNEL_TAG" asahi-quattro-channel "$channel"
-  download_release_asset "$CHANNEL_TAG" asahi-quattro-channel.sig "$channel.sig"
+  download_release_asset "$CHANNEL_TAG" asahi-quattro-channel "$channel" &
+  p1=$!
+  download_release_asset "$CHANNEL_TAG" asahi-quattro-channel.sig "$channel.sig" &
+  p2=$!
+  wait_downloads "$p1" "$p2"
   verify_signature "$channel" "$channel.sig"
   grep -Fxq 'format=1' "$channel" || fail "Unsupported channel pointer format."
   grep -Fxq 'channel=asahi-quattro' "$channel" || fail "Invalid channel pointer."
@@ -125,8 +136,11 @@ fi
 
 say "Verifying release descriptor $release_tag"
 release="$work_dir/asahi-quattro-release"
-download_release_asset "$release_tag" asahi-quattro-release "$release"
-download_release_asset "$release_tag" asahi-quattro-release.sig "$release.sig"
+download_release_asset "$release_tag" asahi-quattro-release "$release" &
+p1=$!
+download_release_asset "$release_tag" asahi-quattro-release.sig "$release.sig" &
+p2=$!
+wait_downloads "$p1" "$p2"
 if [[ -n ${expected_release_sha256:-} ]]; then
   printf '%s  %s\n' "$expected_release_sha256" "$release" | sha256sum --check --status - ||
     fail "Release descriptor checksum verification failed."
@@ -161,15 +175,27 @@ check_checksummed_asset() {
 }
 
 say "Verifying bundle manifest"
-manifest_path=$(check_checksummed_asset asahi-quattro-bundle.manifest "$manifest_sha256")
-download_release_asset "$release_tag" asahi-quattro-bundle.manifest.sig "$manifest_path.sig"
+manifest_path="$work_dir/asahi-quattro-bundle.manifest"
+download_release_asset "$release_tag" asahi-quattro-bundle.manifest "$manifest_path" &
+p1=$!
+download_release_asset "$release_tag" asahi-quattro-bundle.manifest.sig "$manifest_path.sig" &
+p2=$!
+wait_downloads "$p1" "$p2"
+printf '%s  %s\n' "$manifest_sha256" "$manifest_path" | sha256sum --check --status - ||
+  fail "Checksum verification failed for 'asahi-quattro-bundle.manifest'."
 verify_signature "$manifest_path" "$manifest_path.sig"
 grep -Fxq 'format=2' "$manifest_path" || fail "Unsupported bundle manifest format."
 grep -Fxq 'bundle=asahi-quattro' "$manifest_path" || fail "Invalid bundle manifest."
 grep -Fxq "source_commit=$source_commit" "$manifest_path" || fail "Bundle source identity mismatch."
 grep -Fxq 'package_count=6' "$manifest_path" || fail "The release does not contain the complete six-package bundle."
 
+pkg_names=()
+pkg_versions=()
+pkg_arches=()
+pkg_files=()
+pkg_checksums=()
 archives=()
+pkginfos=()
 package_count=0
 while IFS='|' read -r prefix package_name package_version package_arch package_file checksum extra; do
   [[ $prefix == package=* ]] || continue
@@ -183,44 +209,74 @@ while IFS='|' read -r prefix package_name package_version package_arch package_f
     fail "The manifest contains an invalid package filename."
   [[ $checksum =~ ^[0-9a-f]{64}$ && -z $extra ]] || fail "The manifest contains an invalid package checksum."
 
-  say "Fetching $package_name ($sequence/${#EXPECTED_PACKAGES[@]})"
-  package_path="$bundle_dir/$package_file"
-  download_release_asset "$release_tag" "$package_file" "$package_path"
-  download_release_asset "$release_tag" "$package_file.sig" "$package_path.sig"
-  printf '%s  %s\n' "$checksum" "$package_path" | sha256sum --check --status - ||
-    fail "Checksum verification failed for '$package_file'."
-  verify_signature "$package_path" "$package_path.sig"
-  rm -f "$package_path.sig"
-  metadata=$(bsdtar -xOf "$package_path" .PKGINFO 2>/dev/null) ||
-    fail "'$package_file' is not a package archive."
-  grep -Fxq "pkgname = $package_name" <<<"$metadata" || fail "'$package_file' has the wrong package name."
-  grep -Fxq "pkgver = $package_version" <<<"$metadata" || fail "'$package_file' has the wrong package version."
-  grep -Fxq "arch = $package_arch" <<<"$metadata" || fail "'$package_file' has the wrong package architecture."
-  archives+=("$package_path")
+  pkg_names+=("$package_name")
+  pkg_versions+=("$package_version")
+  pkg_arches+=("$package_arch")
+  pkg_files+=("$package_file")
+  pkg_checksums+=("$checksum")
+  archives+=("$bundle_dir/$package_file")
   ((package_count += 1))
 done <"$manifest_path"
 (( package_count == ${#EXPECTED_PACKAGES[@]} )) ||
   fail "The release does not contain the complete six-package bundle."
 
-settings_source=$(bsdtar -xOf "${archives[1]}" .PKGINFO |
-  sed -n 's/^provides = omarchy-quattro-bundle=//p')
-runtime_source=$(bsdtar -xOf "${archives[2]}" .PKGINFO |
-  sed -n 's/^provides = omarchy-quattro-bundle=//p')
+# Download all six packages, their signatures, and the signed helper scripts in parallel.
+dl_pids=()
+for (( i = 0; i < package_count; i++ )); do
+  say "Fetching ${pkg_names[$i]} ($((i + 1))/${#EXPECTED_PACKAGES[@]})"
+  download_release_asset "$release_tag" "${pkg_files[$i]}" "${archives[$i]}" &
+  dl_pids+=($!)
+  download_release_asset "$release_tag" "${pkg_files[$i]}.sig" "${archives[$i]}.sig" &
+  dl_pids+=($!)
+done
+upgrader_path="$work_dir/omarchy-upgrade-to-quattro"
+bundle_updater="$work_dir/omarchy-update-asahi-bundle"
+download_release_asset "$release_tag" omarchy-upgrade-to-quattro "$upgrader_path" &
+dl_pids+=($!)
+download_release_asset "$release_tag" omarchy-update-asahi-bundle "$bundle_updater" &
+dl_pids+=($!)
+download_release_asset "$release_tag" omarchy-update-asahi-bundle.sig "$bundle_updater.sig" &
+dl_pids+=($!)
+if [[ -n $fresh_installer_sha256 ]]; then
+  fresh_installer="$work_dir/omarchy-install-asahi-fresh"
+  download_release_asset "$release_tag" omarchy-install-asahi-fresh "$fresh_installer" &
+  dl_pids+=($!)
+  download_release_asset "$release_tag" omarchy-install-asahi-fresh.sig "$fresh_installer.sig" &
+  dl_pids+=($!)
+fi
+wait_downloads "${dl_pids[@]}"
+
+for (( i = 0; i < package_count; i++ )); do
+  package_name=${pkg_names[$i]}
+  package_version=${pkg_versions[$i]}
+  package_arch=${pkg_arches[$i]}
+  package_file=${pkg_files[$i]}
+  package_path=${archives[$i]}
+  checksum=${pkg_checksums[$i]}
+  printf '%s  %s\n' "$checksum" "$package_path" | sha256sum --check --status - ||
+    fail "Checksum verification failed for '$package_file'."
+  verify_signature "$package_path" "$package_path.sig"
+  rm -f "$package_path.sig"
+  metadata=$(bsdtar -xOqf "$package_path" .PKGINFO 2>/dev/null) ||
+    fail "'$package_file' is not a package archive."
+  grep -Fxq "pkgname = $package_name" <<<"$metadata" || fail "'$package_file' has the wrong package name."
+  grep -Fxq "pkgver = $package_version" <<<"$metadata" || fail "'$package_file' has the wrong package version."
+  grep -Fxq "arch = $package_arch" <<<"$metadata" || fail "'$package_file' has the wrong package architecture."
+  pkginfos+=("$metadata")
+done
+
+settings_source=$(sed -n 's/^provides = omarchy-quattro-bundle=//p' <<<"${pkginfos[1]}")
+runtime_source=$(sed -n 's/^provides = omarchy-quattro-bundle=//p' <<<"${pkginfos[2]}")
 [[ $settings_source == "$source_commit" && $runtime_source == "$source_commit" ]] ||
   fail "Paired packages do not match the source commit."
 
-upgrader_path=$(check_checksummed_asset omarchy-upgrade-to-quattro "$upgrader_sha256")
+printf '%s  %s\n' "$upgrader_sha256" "$upgrader_path" | sha256sum --check --status - ||
+  fail "Checksum verification failed for 'omarchy-upgrade-to-quattro'."
 rm -f "$upgrader_path"
-bundle_updater="$work_dir/omarchy-update-asahi-bundle"
-download_release_asset "$release_tag" omarchy-update-asahi-bundle "$bundle_updater"
-download_release_asset "$release_tag" omarchy-update-asahi-bundle.sig "$bundle_updater.sig"
 printf '%s  %s\n' "$bundle_updater_sha256" "$bundle_updater" | sha256sum --check --status - ||
   fail "Bundle updater checksum verification failed."
 verify_signature "$bundle_updater" "$bundle_updater.sig"
 if [[ -n $fresh_installer_sha256 ]]; then
-  fresh_installer="$work_dir/omarchy-install-asahi-fresh"
-  download_release_asset "$release_tag" omarchy-install-asahi-fresh "$fresh_installer"
-  download_release_asset "$release_tag" omarchy-install-asahi-fresh.sig "$fresh_installer.sig"
   printf '%s  %s\n' "$fresh_installer_sha256" "$fresh_installer" | sha256sum --check --status - ||
     fail "Fresh installer checksum verification failed."
   verify_signature "$fresh_installer" "$fresh_installer.sig"
