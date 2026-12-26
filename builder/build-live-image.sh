@@ -161,7 +161,8 @@ start_root=$(sed -n 's/.*start=\([0-9]*\),.*/\1/p' <<<"$(strip_line "$(
 say "ESP at sector $start_esp, payload at sector $start_root"
 
 say "Writing partition contents"
-dd if="$esp_img" of="$final_img" bs=512 seek="$start_esp" conv=notrunc status=none
+dd if="$esp_img" of="$final_img" bs=4M seek="$((start_esp * 512))" \
+  oflag=seek_bytes conv=notrunc,sparse status=none
 dd if="$payload_img" of="$final_img" bs=4M seek="$((start_root * 512))" \
   oflag=seek_bytes conv=notrunc,sparse status=none
 rm -f "$esp_img"
