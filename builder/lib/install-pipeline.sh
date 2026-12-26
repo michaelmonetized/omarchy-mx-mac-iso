@@ -61,13 +61,15 @@ ip_live_medium_device() {
 }
 
 ip_disk_has_apple_partitions() {
-  local disk=$1 guid
+  local disk=$1 line guid
   while IFS= read -r line; do
-    guid=$(sed -n 's/^.*type=\([^,]*\).*$/\1/p' <<<"$line")
+    [[ $line == *" : "* && $line == *"type="* ]] || continue
+    guid=${line#*type=}
+    guid=${guid%%,*}
     if ds_is_apple_type_guid "$guid"; then
       return 0
     fi
-  done < <(sfdisk -d "$disk" 2>/dev/null | grep ' : ')
+  done < <(sfdisk -d "$disk" 2>/dev/null)
   return 1
 }
 
@@ -108,12 +110,13 @@ ip_discover_targets() {
 
 ip_human_size() {
   local bytes=$1
-  awk -v b="$bytes" 'BEGIN {
-    split("B KiB MiB GiB TiB", u, " ")
-    s = b; i = 1
-    while (s >= 1024 && i < 5) { s /= 1024; i++ }
-    printf "%.0f%s", s, u[i]
-  }'
+  local units=(B KiB MiB GiB TiB)
+  local i=0 div=1
+  while (( i < 4 && bytes >= div * 1024 )); do
+    div=$((div * 1024))
+    ((i += 1))
+  done
+  printf '%d%s' "$(((bytes + div / 2) / div))" "${units[$i]}"
 }
 
 # Emits START|END|SECTORS for every unpartitioned area of the disk.

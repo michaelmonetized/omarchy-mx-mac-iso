@@ -45,12 +45,14 @@ ds_apple_partitions() {
   local image=$1 line name guid found=()
   ds_require_sfdisk
   while IFS= read -r line; do
+    [[ $line == *" : "* && $line == *"type="* ]] || continue
     name=${line%% :*}
-    guid=$(sed -n 's/^.*type=\([^,]*\).*$/\1/p' <<<"$line")
+    guid=${line#*type=}
+    guid=${guid%%,*}
     if ds_is_apple_type_guid "$guid"; then
       found+=("${name##*/}")
     fi
-  done < <(sfdisk -d "$image" 2>/dev/null | grep ' : ')
+  done < <(sfdisk -d "$image" 2>/dev/null)
   (( ${#found[@]} )) && printf '%s\n' "${found[@]}"
   return 0
 }
